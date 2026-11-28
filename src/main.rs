@@ -1,5 +1,6 @@
 //! ArcheryCrate — a control center for ASUS laptops on Linux, built on asusctl.
 
+mod activate;
 mod activity;
 mod migrate;
 mod app;
@@ -121,7 +122,11 @@ fn main() -> eframe::Result<()> {
             return Ok(());
         }
         // Already open? Bring that window up instead of opening a second one.
-        let msg = gfx.map(|m| format!("gfx {}", m.key())).unwrap_or_else(|| "show".into());
+        let mut msg = gfx.map(|m| format!("gfx {}", m.key())).unwrap_or_else(|| "show".into());
+        // A launcher's activation token lets the open window come to the front (see `activate`).
+        if let Some(t) = std::env::var("XDG_ACTIVATION_TOKEN").ok().filter(|t| !t.is_empty()) {
+            msg = format!("{msg} {t}");
+        }
         if daemon::send(&daemon::window_socket(), &msg) {
             return Ok(());
         }

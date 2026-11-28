@@ -181,6 +181,8 @@ pub struct CrateApp {
     /// Slider values just sent: shown until the readings catch up (or a few seconds pass).
     limits_sent: Option<(Instant, BTreeMap<String, i64>)>,
     reboot_pending: bool,
+    /// A token waiting to bring the window to the front (see `bring_to_front`).
+    activation_token: Option<String>,
     shot: Option<Shot>,
     /// "show" / "quit" requests from the tray process (or a second launch).
     tray_rx: Receiver<TrayCmd>,
@@ -252,13 +254,16 @@ impl CrateApp {
             // Requests from the tray process and from a second launch.
             let c = cc.egui_ctx.clone();
             let _ = crate::daemon::listen(&crate::daemon::window_socket(), move |line| {
-                let cmd = match line.as_str() {
-                    "show" => TrayCmd::Show(None),
-                    "quit" => TrayCmd::Quit,
-                    other => match other.strip_prefix("gfx ").and_then(GfxMode::from_key) {
-                        Some(m) => TrayCmd::Gfx(m, None),
+                // "show [token]", "gfx <mode> [token]", "quit".
+                let mut words = line.split_whitespace();
+                let cmd = match (words.next(), words.next(), words.next()) {
+                    (Some("show"), token, _) => TrayCmd::Show(token.map(String::from)),
+                    (Some("quit"), _, _) => TrayCmd::Quit,
+                    (Some("gfx"), Some(m), token) => match GfxMode::from_key(m) {
+                        Some(m) => TrayCmd::Gfx(m, token.map(String::from)),
                         None => return,
                     },
+                    _ => return,
                 };
                 let _ = tray_tx.send(cmd);
                 c.request_repaint();
@@ -332,6 +337,7 @@ impl CrateApp {
             attr_edit: BTreeMap::new(),
             limits_sent: None,
             reboot_pending: false,
+            activation_token: None,
             shot: screenshot.map(|path| Shot {
                 path,
                 frames: 0,
@@ -520,6 +526,18 @@ impl CrateApp {
         }
     }
 
+    /// Show the window in front: un-minimise it, then (on Wayland) hand the compositor the
+    /// activation token from the tray click or launcher; that happens on the next frame, where
+    /// the window's handle is at hand. Without a token, a plain focus request is all there is.
+    fn bring_to_front(&mut self, token: Option<String>) {
+        crate::activate::show(&self.ctx);
+        match token {
+            Some(t) => self.activation_token = Some(t),
+            None => self.ctx.send_viewport_cmd(ViewportCommand::Focus),
+        }
+        self.ctx.request_repaint();
+    }
+
     fn run(&mut self, action: Action) {
         self.busy += 1;
         let c = self.ctx.clone();
@@ -559,14 +577,10 @@ impl CrateApp {
         }
         while let Ok(cmd) = self.tray_rx.try_recv() {
             match cmd {
-                TrayCmd::Show(_) => {
-                    self.ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-                    self.ctx.send_viewport_cmd(ViewportCommand::Focus);
-                }
+                TrayCmd::Show(token) => self.bring_to_front(token),
                 TrayCmd::Profile(p) => self.run(ctl::set_profile(&p)),
-                TrayCmd::Gfx(m, _) => {
-                    self.ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-                    self.ctx.send_viewport_cmd(ViewportCommand::Focus);
+                TrayCmd::Gfx(m, token) => {
+                    self.bring_to_front(token);
                     self.pick_gfx(m);
                 }
                 // The tray process is already quitting; just close.
@@ -2923,7 +2937,13 @@ impl eframe::App for CrateApp {
         }
     }
 
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        if let Some(t) = self.activation_token.take() {
+            if let Err(e) = crate::activate::activate(frame, &t) {
+                eprintln!("couldn't bring the window to the front: {e}");
+                ui.ctx().send_viewport_cmd(ViewportCommand::Focus);
+            }
+        }
         if crate::widgets::is_neon() {
             // Neon: a thin, moving rainbow along the top of the window.
             egui::Panel::top("rainbow")

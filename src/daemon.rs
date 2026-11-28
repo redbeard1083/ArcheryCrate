@@ -100,7 +100,21 @@ pub fn quit_tray() {
 /// Raise the open window, or start one. A new window takes the desktop's activation token
 /// from XDG_ACTIVATION_TOKEN, which is what lets it come up in front with focus on Wayland.
 fn open_window(token: Option<String>) {
-    if !send(&window_socket(), "show") {
+    // An open window gets the token too: it hands it to the compositor to come to the front.
+    let msg = token.as_ref().map_or("show".to_string(), |t| format!("show {t}"));
+    let open = send(&window_socket(), &msg);
+    // One line per click in the runtime folder (emptied on restart), for checking what the
+    // desktop handed over if the window doesn't come to the front.
+    let line = format!(
+        "{} tray click: activation token {}, {}\n",
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+        if token.is_some() { "given" } else { "missing" },
+        if open { "raised the open window" } else { "started a new window" },
+    );
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(runtime_dir().join("archerycrate-tray.log")) {
+        let _ = f.write_all(line.as_bytes());
+    }
+    if !open {
         if let Some(mut c) = self_command(&[]) {
             if let Some(t) = token {
                 c.env("XDG_ACTIVATION_TOKEN", t);
@@ -112,7 +126,11 @@ fn open_window(token: Option<String>) {
 
 /// Ask the window to switch graphics (it shows the restart question), opening it if needed.
 fn ask_window_gfx(m: ctl::GfxMode, token: Option<String>) {
-    if !send(&window_socket(), &format!("gfx {}", m.key())) {
+    let msg = match &token {
+        Some(t) => format!("gfx {} {t}", m.key()),
+        None => format!("gfx {}", m.key()),
+    };
+    if !send(&window_socket(), &msg) {
         if let Some(mut c) = self_command(&["--gfx", m.key()]) {
             if let Some(t) = token {
                 c.env("XDG_ACTIVATION_TOKEN", t);

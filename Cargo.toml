@@ -9,6 +9,12 @@ image = { version = "0.25.10", default-features = false, features = ["png"] }
 ksni = { version = "0.3.7", features = ["blocking"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+# Bringing an open window to the front on Wayland with the tray's activation token
+# (the same libraries and versions the window toolkit already uses).
+raw-window-handle = "0.6.2"
+wayland-backend = { version = "0.3.17", features = ["client_system"] }
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
 
 [profile.release]
 opt-level = 3

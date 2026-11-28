@@ -222,8 +222,12 @@ dependencies = [
  "eframe",
  "image",
  "ksni",
+ "raw-window-handle",
  "serde",
  "serde_json",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
 ]
 
 [[package]]
