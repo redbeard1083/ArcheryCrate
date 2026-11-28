@@ -2,6 +2,12 @@ ArcheryCrate is a control center for ASUS laptops on Linux: performance modes an
 graphics modes, fan curves, battery charge limit and on-battery automation, keyboard lighting,
 and a live dashboard. Developed on a 2022 ROG Zephyrus G14 (GA402RJ) with KDE Plasma on Wayland.
 
+## What's new in 0.4.1
+
+- **Fix: clicking the tray icon brings the window to the front.** On Wayland an open window
+  stayed behind others; it now uses the desktop's activation token from the click (also when
+  ArcheryCrate is launched again from the app menu).
+
 ## What's new in 0.4
 
 - **A new Home page.** The laptop's name is the heading; one combined graph shows CPU,
