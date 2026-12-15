@@ -29,7 +29,9 @@ Stack:
 - wayland-client 0.31 / wayland-backend 0.3 / wayland-protocols 0.32 / raw-window-handle 0.6
   (only for xdg-activation in src/activate.rs; same versions winit already pulls in).
 - External tools called at run time: asusctl (6.5 on the dev machine), cardwire, pkexec,
-  systemctl, busctl, kscreen-doctor, notify-send. All are optional; features degrade.
+  systemctl, busctl, kscreen-doctor, notify-send, openrgb. All are optional; features degrade.
+- OpenRGB is reached over its SDK protocol on TCP 127.0.0.1:6742 (own client in
+  src/openrgb.rs; no crate). The Flatpak needs --share=network for that.
 
 Current version: 0.4.1 (Cargo.toml). Releases: GitHub "redbeard1083/ArcheryCrate".
 
@@ -39,7 +41,7 @@ Current version: 0.4.1 (Cargo.toml). Releases: GitHub "redbeard1083/ArcheryCrate
 
 Build and run:
   cargo build --release              -> target/release/archerycrate
-  cargo test --release               -> 6 unit tests (ctl.rs, hw.rs, settings.rs)
+  cargo test --release               -> 8 unit tests (ctl.rs, hw.rs, settings.rs, openrgb.rs)
   ./target/release/archerycrate      -> opens the window (and starts the tray process)
 
 Command-line options (src/main.rs):
@@ -80,6 +82,8 @@ read whenever --screenshot is given):
   ARCHERYCRATE_HOME_GRID=1 / ARCHERYCRATE_HOME_DETAILED=1   force a Home layout
   ARCHERYCRATE_BOLD_GRAPHS=1 / ARCHERYCRATE_PLAIN_GRAPHS=1  force the graph style
   ARCHERYCRATE_SHOW_TOAST=1       show a sample "Settings applied" message
+  ARCHERYCRATE_OPENRGB_SAMPLE=1   OpenRGB on, with a sample Logitech G915 TKL (nothing contacted)
+  Tip: XDG_CONFIG_HOME=<scratch dir> runs with other settings without touching the real ones.
 
 Files the app writes at run time:
   ~/.config/archerycrate/settings.json             Settings (settings.rs)
@@ -119,6 +123,10 @@ src/setup.rs                   distro detection and asusctl/Cardwire install com
 src/activate.rs                Wayland xdg-activation: raise an already-open window with a token
 src/activity.rs                append/read the tray process's outcome log (last 60)
 src/migrate.rs                 one-time move from the old name "ArmoryCraft"
+src/openrgb.rs                 OpenRGB: SDK protocol client (Client), device/mode model, install
+                               detection and commands, the background Worker ("openrgb" thread)
+src/app_openrgb.rs             child module of app.rs (#[path]): Settings › External features
+                               card, Lighting › Other devices cards, sync_openrgb() upkeep
 packaging/                     .desktop, metainfo, SVG icon, AppImage/Flatpak scripts,
                                release-notes.md (GitHub release body), flatpak/ manifest
 .github/workflows/ci.yml       build + test on push to main and PRs (ubuntu-22.04)
@@ -298,6 +306,34 @@ Wayland / desktop:
 - Batteries: skip power_supply entries with scope=Device (wireless mice/keyboards report a
   "Battery" too, e.g. hidpp_battery_0).
 
+OpenRGB:
+- The client asks for protocol version 4 at most (strings: u16 length incl. NUL; colours
+  0x00BBGGRR; zone segments from v4). Newer servers answer in the version asked for. If a
+  description fails to parse, that device is skipped (eprintln) rather than the whole list.
+- Edits are debounced 250 ms (CrateApp::orgb_pending) and saved in settings.openrgb_devices,
+  keyed by Device::key (name + serial, else location) because OpenRGB's indexes change.
+- Effects without hardware brightness get a darker colour instead (Client::apply).
+- The server is started detached (ctl::spawn_host_detached) and deliberately keeps running
+  after ArcheryCrate closes so Direct-mode colours stay. Screenshot runs never start it,
+  never apply and never restore (shot.is_none() guards in app_openrgb.rs).
+- The laptop's own keyboard shows up in OpenRGB 1.1 as vendor "Asus", "ASUSTeK Computer Inc.
+  N-KEY Device" (named "G533ZM" on the G14!). Device::is_laptop_builtin hides it everywhere;
+  asusctl keeps controlling it.
+- G915 TKL: OpenRGB's driver sends the keyboard's built-in Rainbow Wave with fixed bytes and
+  the keyboard doesn't show it (owner report, 2026-12-15). Device::draws_wave_itself: Rainbow
+  Wave puts the device in Direct and openrgb::spawn_animator streams ~15 frames/s (position
+  from the zone matrix, Device::led_x; phase from the wall clock so window and tray agree).
+  The animator runs in both the window and the tray process; a file lock
+  ($XDG_RUNTIME_DIR/archerycrate-wave.lock, openrgb::wave_lock) lets only one draw, and the
+  other takes over when it exits (an older tray without the animator once left the wave
+  still: "speed doesn't work"). It stops by itself when the active mode is no longer Direct or
+  the saved choice isn't a wave. Colours are quantised to 18 hue steps so OpenRGB's G915 driver
+  can group keys by colour (fewer wireless packets per picture).
+- `cargo test --release dump_live_server -- --ignored --nocapture` prints a running server's
+  devices and modes (read-only).
+- Worker outcomes arrive as Msg::Done with via "OpenRGB"; poll() doesn't decrement `busy` for
+  them (they never went through CrateApp::run).
+
 UI code:
 - widgets::card_sized reserves an exact rect; don't call set_min_height/set_max_height inside.
 - egui_ctx zoom is managed every frame by fit_to_screen (Auto = scale down below 1120x780).
@@ -352,6 +388,13 @@ Change graphics behaviour:
   ctl.rs set_gfx (+ tests in ctl.rs), daemon.rs confirm_gfx_restart, app.rs pick_gfx/dialogs/graphics.
 Change install/setup help:
   setup.rs (install_script, manual_command, cardwire_install); app.rs setup_card.
+Add another external feature (Settings › External features):
+  settings.rs on/off field; a module like openrgb.rs (detection, install action, a worker
+  thread publishing State through Arc<Mutex>); UI in app_openrgb.rs-style child module of app.rs;
+  a row in CrateApp::external_card; its page section where it belongs.
+Change OpenRGB behaviour:
+  openrgb.rs (Client::apply for how a Choice becomes mode/LED packets; check_install;
+  install_script; run() loop); app_openrgb.rs (cards, sync_openrgb restore/debounce).
 Release a version: see HOW TO RUN > Release.
 
 
@@ -361,6 +404,12 @@ Release a version: see HOW TO RUN > Release.
 - Does the 0.4.1 tray-click activation fix work on the owner's KDE session? (untested by click)
 - Flatpak: does it install and run, and can it read the needed /sys files and reach asusctl,
   cardwire, kscreen-doctor through flatpak-spawn --host?
+- OpenRGB (added 2026-12-15) is built from the protocol description and unit-tested against
+  encoded samples only: OpenRGB was not installed on the dev machine, so a real server and the
+  owner's Logitech G915 TKL (Lightspeed receiver 046d:c545) have not been tried. To verify:
+  install, check the device list, Static colour, Breathing, brightness, restore on reopen.
+  Also unconfirmed: that `openrgb --server` stays running without its window on OpenRGB 1.1,
+  and which G915 TKL effects have hardware brightness (others get a darker colour instead).
 - Which keyboard effects (Static, Breathing, Pulse, Color cycle, Rainbow wave) does the GA402RJ
   really support? Does this unit have the lid matrix display (anime_* actions)?
 - Exact behaviour on other asusctl versions: the older command spellings in ctl.rs groups were
@@ -379,3 +428,8 @@ Release a version: see HOW TO RUN > Release.
 -------------
 
 2026-12-15  Initial devnotes created (code at v0.4.1, commit 908b36f).
+2026-12-15  External features: OpenRGB support. Settings card (toggle, installed / device rules /
+            server / devices checks, "Install OpenRGB" via pkexec + distro package or Flathub,
+            start server, restore lighting); Lighting › Other devices cards per OpenRGB device
+            (effects, colour, brightness, speed, direction, "Match the laptop keyboard").
+            Flatpak manifest gains --share=network (local SDK port only).

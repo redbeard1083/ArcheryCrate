@@ -110,6 +110,18 @@ pub struct Settings {
     /// Silent fan curves on battery, whatever the performance mode.
     #[serde(default)]
     pub battery_silent_fans: bool,
+    /// Settings › External features: control other devices' lighting through OpenRGB.
+    #[serde(default)]
+    pub openrgb: bool,
+    /// Start OpenRGB's server when the window opens and it isn't running.
+    #[serde(default = "yes")]
+    pub openrgb_start_server: bool,
+    /// Put each device's remembered lighting back when the window opens.
+    #[serde(default = "yes")]
+    pub openrgb_restore: bool,
+    /// The lighting picked for each OpenRGB device (by `openrgb::Device::key`).
+    #[serde(default)]
+    pub openrgb_devices: BTreeMap<String, crate::openrgb::Choice>,
 }
 
 fn one() -> u8 {

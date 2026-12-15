@@ -15,6 +15,11 @@ use crate::settings::{self, Settings};
 use crate::setup;
 use crate::tray::{self, TrayCmd};
 use crate::widgets::*;
+use crate::openrgb::INSTALL_LABEL as OPENRGB_INSTALL_LABEL;
+
+// OpenRGB: the Settings card, the Lighting page's device cards and their upkeep.
+#[path = "app_openrgb.rs"]
+mod app_openrgb;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -212,6 +217,12 @@ pub struct CrateApp {
     /// Restart as soon as the confirmed graphics change has been written.
     restart_after_gfx: bool,
     restart_confirm: bool,
+    /// OpenRGB (Settings › External features): the background connection, while it's on.
+    orgb: Option<crate::openrgb::Worker>,
+    /// Device lighting choices waiting to be sent (sent shortly after the last edit).
+    orgb_pending: BTreeMap<String, Instant>,
+    /// Devices whose remembered lighting was already put back this session.
+    orgb_restored: std::collections::BTreeSet<String>,
 }
 
 impl CrateApp {
@@ -364,7 +375,15 @@ impl CrateApp {
             gfx_confirm: None,
             restart_after_gfx: false,
             restart_confirm: false,
+            orgb: None,
+            orgb_pending: BTreeMap::new(),
+            orgb_restored: Default::default(),
         };
+        // ARCHERYCRATE_OPENRGB_SAMPLE=1: a screenshot with a sample Logitech keyboard (not saved).
+        if app.shot.is_some() && std::env::var_os("ARCHERYCRATE_OPENRGB_SAMPLE").is_some() {
+            app.settings.openrgb = true;
+            app.orgb = Some(crate::openrgb::Worker::sample());
+        }
         if let Some(p) = page {
             if let Some(pg) = Page::ALL.iter().find(|x| x.title().eq_ignore_ascii_case(&p)) {
                 app.page = *pg;
@@ -384,6 +403,10 @@ impl CrateApp {
         app.push_history();
         if app.shot.is_none() && app.settings.tray_icon {
             app.start_tray();
+        }
+        if app.shot.is_none() {
+            // Draws OpenRGB device waves (the tray process has one too; only one draws at a time).
+            crate::openrgb::spawn_animator();
         }
         app.refresh_panel_info(Duration::ZERO);
         app
@@ -552,7 +575,15 @@ impl CrateApp {
                     self.last_tool_check = Instant::now();
                 }
                 Msg::Done(o) => {
-                    self.busy = self.busy.saturating_sub(1);
+                    // OpenRGB's own changes come from its worker, not from `run`.
+                    if o.via != "OpenRGB" {
+                        self.busy = self.busy.saturating_sub(1);
+                    }
+                    if o.label == OPENRGB_INSTALL_LABEL {
+                        if let Some(w) = &self.orgb {
+                            w.send(crate::openrgb::Cmd::Refresh);
+                        }
+                    }
                     if o.label.starts_with(ctl::AURA_LABEL) {
                         self.aura_running = false;
                     }
@@ -2065,6 +2096,7 @@ impl CrateApp {
                 }
             }
         });
+        self.openrgb_lighting(ui);
     }
 
     fn gfx_mode(&self) -> GfxMode {
@@ -2415,8 +2447,10 @@ impl CrateApp {
     }
 
     fn system(&mut self, ui: &mut Ui) {
-        page_title(ui, "Settings", "Setup, how ArcheryCrate starts, plus display and firmware options.");
+        page_title(ui, "Settings", "Setup, external features, how ArcheryCrate starts, plus display and firmware options.");
         self.setup_card(ui);
+        ui.add_space(4.0);
+        self.external_card(ui);
         // Side by side when there's room for the App card's rows of buttons; stacked otherwise,
         // so the two never overlap in a narrow window.
         if ui.available_width() >= 1250.0 {
@@ -2908,6 +2942,7 @@ impl eframe::App for CrateApp {
         self.poll();
         self.auto_recheck_tools();
         self.send_pending_aura();
+        self.sync_openrgb();
         self.take_stock();
         self.send_pending_fans();
         self.follow_theme(ctx);

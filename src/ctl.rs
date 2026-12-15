@@ -193,6 +193,21 @@ pub fn run_host(args: &[&str]) -> Result<String, String> {
     run(&argv(args))
 }
 
+/// Start a long-running host program (e.g. OpenRGB's server) without waiting for it. It keeps
+/// running after ArcheryCrate exits; a small thread collects it if it ends first.
+pub fn spawn_host_detached(args: &[&str]) -> Result<(), String> {
+    let mut child = host_command(&argv(args))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("could not start {}: {e}", args[0]))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
 /// Some tools know `--version`; asusctl 6.x only answers `asusctl info`.
 fn version_of(cmd: &str) -> Option<String> {
     for flag in ["--version", "info", "-V"] {

@@ -3,6 +3,7 @@
 mod activate;
 mod activity;
 mod migrate;
+mod openrgb;
 mod app;
 mod ctl;
 mod daemon;

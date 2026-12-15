@@ -239,6 +239,9 @@ pub fn run_tray() {
         });
     }
 
+    // OpenRGB device waves ArcheryCrate draws itself keep moving while the tray runs.
+    crate::openrgb::spawn_animator();
+
     // asusctl availability, for changing the profile from the tray menu.
     let (msg_tx, msg_rx) = channel::<Msg>();
     ctl::detect_tools(msg_tx.clone(), || {});

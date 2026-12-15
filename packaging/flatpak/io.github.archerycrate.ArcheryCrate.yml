@@ -12,6 +12,9 @@ finish-args:
   - --device=dri
   # Run asusctl, cardwire and pkexec on the host (flatpak-spawn --host).
   - --talk-name=org.freedesktop.Flatpak
+  # OpenRGB lighting: its SDK server listens on 127.0.0.1:6742 (local only; nothing else is
+  # contacted).
+  - --share=network
   # Tray icon.
   - --talk-name=org.kde.StatusNotifierWatcher
   # "Start when I log in" writes ~/.config/autostart/archerycrate.desktop.
