@@ -718,7 +718,8 @@ pub fn check_install() -> Found {
         f.version = crate::ctl::run_host(&["openrgb", "--version"])
             .ok()
             .and_then(|t| t.lines().find(|l| l.contains("OpenRGB")).map(|l| l.trim().to_string()))
-            .map(|l| l.trim_start_matches("OpenRGB").trim().to_string())
+            // "OpenRGB 1.1, for controlling RGB lighting." -> "1.1"
+            .and_then(|l| l.trim_start_matches("OpenRGB").split_whitespace().next().map(|v| v.trim_end_matches([',', '.']).to_string()))
             .filter(|v| !v.is_empty());
     }
     let rules = "for f in /usr/lib/udev/rules.d/*openrgb* /lib/udev/rules.d/*openrgb* \
