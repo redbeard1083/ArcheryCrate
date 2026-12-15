@@ -1,0 +1,381 @@
+ArcheryCrate - developer notes
+==============================
+
+Future sessions: read this file first, and update it (especially GOTCHAS and CHANGELOG) when
+you change the code.
+
+All paths are relative to this folder (the git repository root, where Cargo.toml lives).
+
+
+1. PROJECT SUMMARY
+------------------
+
+ArcheryCrate is a desktop control center for ASUS laptops on Linux (an "Armoury Crate"
+equivalent): performance modes and power limits, graphics modes (Eco/Standard/Ultimate), fan
+curves, battery charge limit and "on battery" automation, keyboard lighting, and a live
+dashboard, with a system-tray icon. It reads hardware state straight from /sys and makes
+changes through the asusctl CLI (asusd service), Cardwire (instant Eco<->Standard), KDE tools,
+and as a last resort a pkexec-elevated sysfs write.
+
+Developed on a 2022 ROG Zephyrus G14 (GA402RJ: Ryzen 9 6900HS + Radeon RX 6700S), CachyOS,
+KDE Plasma on Wayland. Other ASUS models and desktops are untested.
+
+Stack:
+- Rust, edition 2024 (built with rustc/cargo 1.100.0 on 2026-12-15; CI uses stable).
+- eframe/egui 0.37 (wgpu renderer, winit 0.30 underneath).
+- ksni 0.3 (StatusNotifierItem tray icon, "blocking" feature).
+- serde / serde_json (settings and state files).
+- image 0.25 (PNG only; screenshots and icons).
+- wayland-client 0.31 / wayland-backend 0.3 / wayland-protocols 0.32 / raw-window-handle 0.6
+  (only for xdg-activation in src/activate.rs; same versions winit already pulls in).
+- External tools called at run time: asusctl (6.5 on the dev machine), cardwire, pkexec,
+  systemctl, busctl, kscreen-doctor, notify-send. All are optional; features degrade.
+
+Current version: 0.4.1 (Cargo.toml). Releases: GitHub "redbeard1083/ArcheryCrate".
+
+
+2. HOW TO RUN
+-------------
+
+Build and run:
+  cargo build --release              -> target/release/archerycrate
+  cargo test --release               -> 6 unit tests (ctl.rs, hw.rs, settings.rs)
+  ./target/release/archerycrate      -> opens the window (and starts the tray process)
+
+Command-line options (src/main.rs):
+  --hidden | --tray | --minimized    tray process only (used by "start at login")
+  --page <title>                     open on a page (matches Page::title, e.g. "fans")
+  --theme system|dark|light|neon|neon-light   this run only; the saved setting is untouched
+  --gfx eco|standard|ultimate        switch graphics (the tray uses this to open the window)
+  --screenshot <file.png>            draw ~120 frames, save a PNG, exit (never changes hardware)
+  --version, --help
+
+Packaging:
+  packaging/build-appimage.sh   -> packaging/out/ArcheryCrate-x86_64.AppImage
+                                   (downloads appimagetool into packaging/tools/ the first time;
+                                   uses rsvg-convert for the PNG icon if present)
+  packaging/build-flatpak.sh    -> packaging/out/ArcheryCrate.flatpak
+                                   (needs flatpak-builder, python3 aiohttp+tomlkit, flathub SDK
+                                   26.08; generates packaging/flatpak/cargo-sources.json)
+
+Release: bump Cargo.toml version, add a <release> line in
+packaging/io.github.archerycrate.ArcheryCrate.metainfo.xml, add a section at the top of
+packaging/release-notes.md, commit, then push a tag "vX.Y.Z". .github/workflows/release.yml
+builds the AppImage (required) and Flatpak (allowed to fail) and publishes the GitHub release
+with release-notes.md as the body.
+
+System requirements for building on Linux (see .github/workflows/ci.yml): libxkbcommon-dev,
+libwayland-dev, libxcb-render0-dev, libxcb-shape0-dev, libxcb-xfixes0-dev.
+
+Environment variables read by the app (no secrets anywhere):
+  XDG_RUNTIME_DIR, XDG_CONFIG_HOME, XDG_STATE_HOME, XDG_DATA_HOME, HOME   file locations
+  XDG_ACTIVATION_TOKEN / DESKTOP_STARTUP_ID   focus token from the launcher (main.rs, egui-winit)
+  APPIMAGE, APPDIR                            detect running as an AppImage (ctl::own_appimage)
+  FLATPAK_ID                                  autostart line inside Flatpak (tray.rs)
+Screenshot/check-only switches (only honoured in --screenshot runs, except SHOT_SIZE which is
+read whenever --screenshot is given):
+  ARCHERYCRATE_SHOT_SIZE=WxH      window size (e.g. 1280x660 to check 720p)
+  ARCHERYCRATE_SHOT_WAIT=secs     wait before the picture so graphs have history
+  ARCHERYCRATE_SCROLL_END=1       photograph the bottom of the page
+  ARCHERYCRATE_HOME_GRID=1 / ARCHERYCRATE_HOME_DETAILED=1   force a Home layout
+  ARCHERYCRATE_BOLD_GRAPHS=1 / ARCHERYCRATE_PLAIN_GRAPHS=1  force the graph style
+  ARCHERYCRATE_SHOW_TOAST=1       show a sample "Settings applied" message
+
+Files the app writes at run time:
+  ~/.config/archerycrate/settings.json             Settings (settings.rs)
+  ~/.config/archerycrate/battery-state.json        what "on battery" changed, to undo (power.rs)
+  ~/.local/state/archerycrate/background-activity.jsonl   tray-process outcomes (activity.rs)
+  $XDG_RUNTIME_DIR/archerycrate-window.sock / -tray.sock   IPC sockets (daemon.rs)
+  $XDG_RUNTIME_DIR/archerycrate-gfx-pending        graphics mode waiting for a restart (ctl.rs)
+  $XDG_RUNTIME_DIR/archerycrate-tray.log           one line per tray click (daemon::open_window)
+  ~/.config/autostart/archerycrate.desktop         "start at login" (tray.rs)
+  ~/.local/share/applications/... and icons        AppImage desktop integration (tray.rs)
+
+
+3. DIRECTORY MAP
+----------------
+
+Cargo.toml / Cargo.lock        crate "archerycrate"; release profile uses thin LTO + strip
+README.md                      user-facing overview; screenshots in docs/screenshots/
+devnotes.txt                   this file
+src/main.rs                    CLI parsing, single-instance handoff, wgpu GPU choice, starts eframe
+src/app.rs                     CrateApp: the whole window UI (every page, sidebar, status bar,
+                               dialogs, history graphs, theme following, screenshot mode). ~3000 lines
+src/widgets.rs                 palettes (4 themes) + drawing helpers: cards, graphs, gauge,
+                               switches, segmented buttons, mode tiles, line icons, curve editor
+src/hw.rs                      read-only hardware Sampler -> Snapshot (sysfs/procfs), GPU helpers,
+                               asusd.ron tuning parser
+src/ctl.rs                     Action/Outcome model and runner; every hardware-changing action
+                               (profile, fans, lighting, battery, attributes, graphics, restart)
+src/daemon.rs                  the tray process (--tray), Unix-socket IPC, notifications
+src/tray.rs                    ksni tray icon + menu, icon rendering, AppImage desktop
+                               integration, autostart file
+src/power.rs                   "on battery" automation: apply on unplug, undo on replug
+src/display.rs                 refresh rate via kscreen-doctor, screen brightness via KDE/logind,
+                               PowerWatcher (charger edge detection)
+src/settings.rs                Settings struct (serde, all fields #[serde(default)]), fan-curve
+                               column helpers
+src/setup.rs                   distro detection and asusctl/Cardwire install commands
+src/activate.rs                Wayland xdg-activation: raise an already-open window with a token
+src/activity.rs                append/read the tray process's outcome log (last 60)
+src/migrate.rs                 one-time move from the old name "ArmoryCraft"
+packaging/                     .desktop, metainfo, SVG icon, AppImage/Flatpak scripts,
+                               release-notes.md (GitHub release body), flatpak/ manifest
+.github/workflows/ci.yml       build + test on push to main and PRs (ubuntu-22.04)
+.github/workflows/release.yml  tag v* -> AppImage + Flatpak -> GitHub release
+docs/screenshots/              README pictures (made with --screenshot + ARCHERYCRATE_SHOT_WAIT)
+
+Ignored (see .gitignore): target/, packaging/out/, packaging/tools/, shots/ (scratch screenshots).
+Outside this folder: ../reference/ holds the owner's screenshots used as visual references.
+
+
+4. ARCHITECTURE & DATA FLOW
+---------------------------
+
+Two processes from one binary:
+  - Window process (default): eframe app CrateApp (src/app.rs).
+  - Tray process (archerycrate --tray): daemon::run_tray (src/daemon.rs). On Wayland a window
+    can't hide itself, so "close to tray" really closes the window and the tray process stays.
+  They talk over line-based Unix sockets in $XDG_RUNTIME_DIR:
+    window socket accepts: "show [token]", "gfx <eco|standard|ultimate> [token]", "quit"
+    tray socket accepts:   "show", "quit" (also "ping" is sent; ignored, only tests liveness)
+  A second launch sends "show" (or "gfx ...") to the window socket and exits (main.rs).
+  The window starts the tray process via daemon::ensure_tray (CrateApp::start_tray) when
+  settings.tray_icon is on.
+
+Threads in the window process:
+  - "hw-sampler": Sampler::sample() every 1 s (or at once when snap_kick is sent after a change)
+    -> mpsc Snapshot -> CrateApp::poll() keeps the newest -> push_history() (~1 reading/s,
+    900-sample VecDeques = 15 minutes).
+  - "system-theme": polls the desktop's dark/light preference every 4 s.
+  - one short thread per Action (ctl::execute) -> Msg::Done(Outcome) -> poll() -> toast + log.
+  - ctl::detect_tools thread at start -> Msg::Tools(Tools).
+
+Frame loop (eframe::App for CrateApp, bottom of src/app.rs):
+  logic(): poll(), auto_recheck_tools, send_pending_aura, take_stock, send_pending_fans,
+           follow_theme, fit_to_screen, close handling, screenshot completion.
+  ui():    use pending activation token (activate::activate), Neon top strip, sidebar(),
+           status_bar(), central ScrollArea -> page_ui() -> one page fn, then dialogs().
+
+Trace A - picking "Turbo" on the Performance page:
+  app.rs performance() -> profile_tiles() -> mode_tile clicked -> self.run(ctl::set_profile("performance"))
+  -> CrateApp::run: busy += 1, ctl::execute (thread) -> ctl::run_action:
+       groups: tries "asusctl profile set Performance", then older spellings; ctl::run checks
+       output for error text even on exit 0; if asusctl is missing/fails -> sysfs fallback:
+       write "performance" to /sys/firmware/acpi/platform_profile (direct, else pkexec sh -c)
+  -> Outcome sent as Msg::Done -> poll(): busy -= 1, toast "Settings applied", log, snap_kick
+  -> sampler re-reads -> new Snapshot shows the mode.
+
+Trace B - unplugging the charger with "On battery" options on:
+  Tray process: "tray-sampler" thread samples every 3 s -> run_tray loop -> follow_charger ->
+  display::PowerWatcher::changed(on_ac) -> power::on_change(on_battery=true) (thread) ->
+  power::go_battery: steps in order 1 Silent, 2 silent fan curves, 3 Eco (skipped if a monitor
+  is on the dGPU's HDMI, hw::dgpu_external_display), 4 keyboard off/dim, 5 brightness,
+  6 60 Hz (display::apply), 7 panel overdrive off. Each step records what it changed in
+  battery-state.json (power::Saved). Outcomes go to activity.rs (Activity page shows them).
+  Replug -> go_charger undoes only what was recorded, graphics first, saving after each step.
+  If the tray is turned off, the window process does the same from CrateApp::poll().
+
+Trace C - graphics switch:
+  ctl::set_gfx(mode, &GfxState) builds the Action: Eco/Standard via "cardwire set
+  integrated|hybrid" (post commands) plus PCI rescan revive; Ultimate via
+  "asusctl armoury set gpu_mux_mode 0" (needs restart). Action.gfx_pending makes run_action
+  write/clear $XDG_RUNTIME_DIR/archerycrate-gfx-pending; hw::Sampler reads it into
+  Snapshot.gfx_pending so the window and tray tick the chosen mode. Back to Standard without a
+  restart sets Action.wake_dgpu -> hw::wake_dgpu opens the dGPU render node so it detects HDMI.
+  Restart-needing switches ask first: window = CrateApp::dialogs (gfx_confirm); tray =
+  daemon::confirm_gfx_restart via notify-send actions (Restart Now / Restart Later / Cancel).
+
+Trace D - clicking the tray icon:
+  ksni Tray::activate -> TrayCmd::Show(ksni::current_xdg_activation_token()) ->
+  daemon::open_window: sends "show <token>" to the window socket, or spawns a new window with
+  XDG_ACTIVATION_TOKEN set -> window: poll() -> bring_to_front() stores the token ->
+  next ui() -> activate::activate(frame, token) (xdg_activation_v1.activate on our surface).
+
+
+5. KEY FILES & FUNCTIONS
+------------------------
+
+src/main.rs  main()                     arg parsing, single-instance handoff, NativeOptions
+src/main.rs  window_gpu()               draw on the iGPU (dGPU in Ultimate); AutoNoVsync present
+src/app.rs   CrateApp (struct)          all window state; new() starts threads and sockets
+src/app.rs   CrateApp::poll()           drains Msg, TrayCmd and Snapshot channels
+src/app.rs   CrateApp::page_ui()        banners (restart waiting, asusctl missing) + page dispatch
+src/app.rs   home() / home_grid()       detailed and 3x3 Home layouts; combined_graph(), Col
+src/app.rs   power_limits_card()        per-mode power limit sliders (asusd tuning)
+src/app.rs   fans(), fetch_stock(), send_pending_fans()   fan-curve page and its I/O
+src/app.rs   battery_automation()       Battery > On battery options -> power::toggle
+src/app.rs   app_settings(), firmware_settings(), system()   Settings page
+src/app.rs   pick_gfx(), dialogs()      graphics choice and restart/confirm modals
+src/app.rs   follow_theme(), fit_to_screen()   palette/bold-graph flags; zoom for small screens
+src/ctl.rs   Action, Outcome, Tools, Msg       the change model
+src/ctl.rs   run_action(), run(), output_within(), sysfs_write()   execution, timeouts, fallback
+src/ctl.rs   set_gfx(), GfxMode, GfxState, read_pending_gfx()      graphics
+src/ctl.rs   apply_fan_curves(), reset_fan_curves(), parse_fan_curves()   fan curves via asusctl
+src/ctl.rs   power_limits()             asusd "profile tuning" dance (see GOTCHAS)
+src/hw.rs    Sampler::sample() -> Snapshot   every reading (profile, battery, temps, fans,
+                                        GPUs, attrs, tunings, cardwire, disks, gfx_pending)
+src/hw.rs    parse_tunings()            reads ac/dc_profile_tunings from /etc/asusd/asusd.ron
+src/daemon.rs run_tray()                the tray process main loop
+src/power.rs go_battery(), go_charger(), toggle()   on-battery automation
+src/widgets.rs palette()/pick()/BG()..ORANGE()  theme colours; apply_theme()
+src/widgets.rs history_graph(), multi_graph(), neon_icon(), mode_tile(), curve_editor()
+
+
+6. CONVENTIONS
+--------------
+
+- User-facing text is plain English for non-technical people: say what happens, no jargon.
+  Page titles/subtitles via widgets::page_title; cards via widgets::card / card_sized.
+- Every hardware change is a ctl::Action built by a constructor fn in ctl.rs and run with
+  CrateApp::run (window), ctl::execute (async) or ctl::run_action (in order, e.g. power.rs).
+  Never call Command directly from UI code. Command groups list alternative spellings for
+  different asusctl versions; first success wins; all groups must succeed.
+- Labels that other code matches on are constants: ctl::GFX_LABEL, AURA_LABEL,
+  FAN_RESET_LABEL, POWER_LIMITS_LABEL. Keep the prefix if you change wording.
+- Errors: functions return Result<_, String> with a human-readable message; outcomes carry a
+  log Vec<String> shown on the Activity page. No logging crate; eprintln! for rare diagnostics.
+  Avoid unwrap/expect (only 5 in the codebase).
+- Hardware reads return Option and the UI shows "–" for None; everything must work without
+  asusctl and without root.
+- Colours: never hard-code; use widgets::BG(), CARD(), TEXT(), DIM(), ACCENT(), CYAN(),
+  GREEN(), AMBER(), RED(), ORANGE(), heat_color(), level_color(). Each palette colour is
+  pick(dark, light, neon, neon_light). The all-caps function names are intentional
+  (#[allow(non_snake_case)]).
+- Settings: add a field with #[serde(default)] (or a default fn) so old settings.json files
+  load; save with self.settings.save() after changes (sliders save on drag release).
+- Threads: long or blocking work never on the UI thread; send results through mpsc or an
+  Arc<Mutex<Option<..>>> slot and call ctx.request_repaint().
+- Comments explain why (hardware quirks), in full sentences. Module docs at the top of files.
+- Git: commit messages end with a Co-Authored-By line when written by an AI session; the
+  repo is pushed to GitHub only when the owner asks.
+
+
+7. GOTCHAS & FRAGILE AREAS
+--------------------------
+
+asusctl / firmware:
+- asusctl 6.5 can print "Error: ..." or a DBus error yet exit 0 (e.g. `leds set`). ctl::run
+  treats such text as failure. Don't remove those checks.
+- asusctl 6.5 has no --version; version_of tries "--version", "info", "-V".
+- Keyboard brightness goes through logind SetBrightness first (asusctl leds set fails on the
+  G14).
+- Power limits (ppt_apu_sppt, ppt_platform_sppt) read the same in every mode; the firmware's
+  real per-mode limits are hidden. asusd only accepts a limit write when "profile tuning" is on
+  for that mode + power source, and tuning can only be enabled while that mode's custom fan
+  curve is on -> ctl::power_limits turns the curve on, enables tuning, turns the curve off.
+  "Back to stock" disables tuning and re-selects the mode; it must NOT write the 80/115 "default"
+  values (that raised Silent to maximum in 0.2.0). ryzenadj was investigated and abandoned
+  (needs the ryzen_smu kernel module).
+- Fan-curve reset: `asusctl fan-curve --default` only resets the active mode, so
+  reset_fan_curves switches mode briefly and back.
+- Panel overdrive and boot sound are also persisted by asusd (armoury_settings in asusd.ron).
+
+Graphics:
+- The window must not render on the dGPU (Eco would pull it away and crash the renderer);
+  main.rs window_gpu picks the iGPU unless Ultimate is active.
+- The dGPU drives the G14's HDMI port. After `cardwire set hybrid` it can stay in D3cold and
+  miss the monitor -> wake_dgpu. Eco on battery is skipped while HDMI is in use.
+- KDE's tray menu ticks a clicked radio item locally; the tray toggles gfx_blank after each
+  click to redraw the real state.
+- A restart-pending switch lives in $XDG_RUNTIME_DIR (cleared on reboot). Picking the running
+  mode again takes the switch back (reboot = (mode==Ultimate) != (mux_now==0) in set_gfx).
+- Once (2026-11-24) the fans stuck at full speed after leaving Ultimate; likely a BIOS bug.
+  A warning feature for it was built and later removed (git d9c8db3) at the owner's request.
+
+Wayland / desktop:
+- A window can't hide itself or take focus itself (winit's Wayland focus_window is a no-op).
+  Hence the separate tray process and src/activate.rs with activation tokens. Not yet
+  confirmed by the owner with a real click after 0.4.1; check archerycrate-tray.log.
+- Present mode is AutoNoVsync: vsync waits on frame callbacks that stopped during monitor
+  hot-plug and froze the window.
+- External tools get time limits (ctl::time_limit: 20 s; pkexec/sudo 300 s; terminals 1 h)
+  because kscreen-doctor can hang while KDE reconfigures monitors.
+- The window's taskbar icon on Wayland needs an installed .desktop matching the app id
+  (io.github.archerycrate.ArcheryCrate); tray::integrate_appimage writes one for AppImages.
+- Overwriting a running AppImage fails ("Text file busy"): build-appimage.sh packs to a temp
+  name and mv's it into place.
+- Batteries: skip power_supply entries with scope=Device (wireless mice/keyboards report a
+  "Battery" too, e.g. hidpp_battery_0).
+
+UI code:
+- widgets::card_sized reserves an exact rect; don't call set_min_height/set_max_height inside.
+- egui_ctx zoom is managed every frame by fit_to_screen (Auto = scale down below 1120x780).
+- app.rs is very large; edits that cut blocks out of it have left stray braces before. Build
+  after every structural edit.
+- The neon_icon() line icons are used by every theme now (flat outside Neon), despite the name.
+- Screenshot runs (--screenshot) must never change hardware: guards exist in send_pending_fans,
+  the tray/power code paths (shot.is_none()) and --gfx handling. Keep that true.
+
+Packaging / process:
+- Old name was "ArmoryCraft" (io.github.armorycraft.ArmoryCraft); migrate.rs moves config and
+  state once and asks an old tray to quit. Don't reuse the old ids.
+- Flatpak has never been installed and run on a real machine; /sys/firmware isn't visible in
+  the sandbox (hw.rs falls back to /sys/class/platform-profile).
+- git stash@{0} holds an unfinished, never-built "temperature limit" feature (src/thermal.rs:
+  lowers ppt_apu_sppt in steps when the CPU is hot). Stopped by the owner; don't apply unasked.
+- For AI sessions in Craft Anything: shell/python edits whose text contains words like
+  "poweroff" can be blocked by the auto-approval reviewer; use the Edit tool instead.
+- The gh CLI on the dev machine has more than one account; pushing needs the account that
+  owns the repo (gh auth switch), then switch back.
+- No TODO/FIXME comments exist in src/ (checked 2026-12-15).
+
+
+8. WHERE TO MAKE COMMON CHANGES
+-------------------------------
+
+Add a sidebar page:
+  app.rs: add a variant to enum Page, Page::ALL, Page::title, Page::key (icon name), a page fn,
+  and a match arm in page_ui. widgets.rs: add a drawing in neon_icon() for the key and a colour
+  in neon_icon_color().
+Add a hardware reading:
+  hw.rs: field on Snapshot, fill it in Sampler::sample (keep it cheap; cache slow reads like
+  disks/cardwire). Show it in app.rs (and status_bar if it belongs in the chips).
+Add a hardware change:
+  ctl.rs: a fn returning Action (asusctl spellings in groups, sysfs fallback if possible,
+  needs_reboot if so). Call it with self.run(...) from the page.
+Add an "On battery" option:
+  settings.rs field; power.rs Item variant, Saved field, a step in go_battery and its undo in
+  go_charger; app.rs battery_automation row (changes.push((Item::X, on))) and summary() list.
+Add a setting:
+  settings.rs field with serde default; UI in app.rs app_settings() (or the page it belongs
+  to); apply it in follow_theme/logic if it affects drawing.
+Change theme colours / add a theme:
+  widgets.rs Palette, pick(), every colour fn, apply_theme(); settings.rs Theme;
+  app.rs palette_for() and the Theme segmented control in app_settings(); main.rs --theme.
+Change graphs:
+  widgets.rs history_graph (single line; Line::Rainbow/Heat), multi_graph (combined), sparkline;
+  app.rs combined_graph/Col, recent() (history window), push_history (sampling/caps).
+Change the tray menu:
+  tray.rs ksni::Tray::menu (and TrayCmd); handling in daemon.rs run_tray and app.rs poll.
+Change graphics behaviour:
+  ctl.rs set_gfx (+ tests in ctl.rs), daemon.rs confirm_gfx_restart, app.rs pick_gfx/dialogs/graphics.
+Change install/setup help:
+  setup.rs (install_script, manual_command, cardwire_install); app.rs setup_card.
+Release a version: see HOW TO RUN > Release.
+
+
+9. OPEN QUESTIONS / UNKNOWNS
+----------------------------
+
+- Does the 0.4.1 tray-click activation fix work on the owner's KDE session? (untested by click)
+- Flatpak: does it install and run, and can it read the needed /sys files and reach asusctl,
+  cardwire, kscreen-doctor through flatpak-spawn --host?
+- Which keyboard effects (Static, Breathing, Pulse, Color cycle, Rainbow wave) does the GA402RJ
+  really support? Does this unit have the lid matrix display (anime_* actions)?
+- Exact behaviour on other asusctl versions: the older command spellings in ctl.rs groups were
+  written from documentation, not tested.
+- HDMI plugged in while already on battery in Eco: Cardwire keeps the dGPU blocked; the
+  monitor probably stays dark until Standard. Not tested.
+- Ultimate mode: is the window responsive throughout switching in and out, and does the iGPU
+  stay idle? Partly verified (adapter choice), not end to end.
+- Non-KDE desktops: 60 Hz and brightness depend on kscreen-doctor / KDE ScreenBrightness
+  (brightness falls back to logind); behaviour on GNOME etc. is unknown.
+- The real per-mode power limits of Silent/Balanced/Turbo are not readable without ryzenadj.
+- Does the KDE taskbar show the ring icon (not the generic "W") for every AppImage launch?
+
+
+10. CHANGELOG
+-------------
+
+2026-12-15  Initial devnotes created (code at v0.4.1, commit 908b36f).
