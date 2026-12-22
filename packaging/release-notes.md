@@ -2,6 +2,20 @@ ArcheryCrate is a control center for ASUS laptops on Linux: performance modes an
 graphics modes, fan curves, battery charge limit and on-battery automation, keyboard lighting,
 and a live dashboard. Developed on a 2022 ROG Zephyrus G14 (GA402RJ) with KDE Plasma on Wayland.
 
+## What's new in 0.5.1
+
+- **Fix: G915 TKL effects now change.** The keyboard ignores its own effects when OpenRGB sends
+  them, so ArcheryCrate now draws Static, Off, Breathing, Spectrum Cycle and Rainbow Wave
+  itself, key by key.
+- **New: G915 Reactive (Ripple).** Keys light up as you press them and a ring of your colour
+  spreads out. ArcheryCrate reads only which keys of that keyboard are pressed, only while
+  this effect is picked, and stores nothing (the Flatpak now has device access for this).
+- **Smoother, faster effects.** The rainbow wave fades from colour to colour instead of
+  jumping; the speed slider now goes much faster (a full wave in 1.5 s at the top).
+- **Fix: two copies no longer fight.** When ArcheryCrate runs in more than one user account,
+  only one draws the keyboard's effects and it follows the newest choice from either. The
+  Lighting page warns when another account runs ArcheryCrate (an older copy there still fights).
+
 ## What's new in 0.5.0
 
 - **External features: OpenRGB lighting.** A new card in Settings turns on lighting control for

@@ -416,6 +416,7 @@ fn rgb_preview(ui: &mut Ui, d: &Device, c: &Choice, m: &openrgb::Mode, t: f32) {
     let col = Color32::from_rgb(c.color[0], c.color[1], c.color[2]);
     let spd = 0.4 + 1.6 * c.speed as f32 / 100.0;
     let dir = if c.direction == 0 { 1.0 } else { -1.0 };
+    let wave_secs = openrgb::wave_period(c.speed) as f32;
     let off = m.is_off();
     let kind = mode_kind(m);
     let uses_color = m.uses_color();
@@ -431,7 +432,8 @@ fn rgb_preview(ui: &mut Ui, d: &Device, c: &Choice, m: &openrgb::Mode, t: f32) {
                 lerp_color(Color32::BLACK, base, ((t * spd * 1.5).sin() * 0.5 + 0.5).powf(1.5))
             }
             Anim::Cycle => hsv(t * 0.1 * spd, 1.0, 1.0),
-            Anim::Wave => hsv(x * 0.8 + dir * t * 0.25 * spd, 1.0, 1.0),
+            // The same pace as the wave on the keyboard itself.
+            Anim::Wave => hsv(x + dir * t / wave_secs, 1.0, 1.0),
         }
     };
     let bright = 0.35 + 0.65 * c.brightness as f32 / 100.0;
@@ -518,8 +520,8 @@ fn rgb_controls(ui: &mut Ui, d: &Device, c: &mut Choice, laptop: [u8; 3]) {
             }).color(DIM()));
         });
     }
-    let drawn = openrgb::is_wave(&m.name) && d.draws_wave_itself();
-    if m.has_direction() || drawn {
+    let drawn = d.draws(c);
+    if m.has_direction() || (drawn && openrgb::is_wave(&m.name)) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Direction").color(DIM()));
             let mut i = c.direction.min(1) as usize;
@@ -529,11 +531,32 @@ fn rgb_controls(ui: &mut Ui, d: &Device, c: &mut Choice, laptop: [u8; 3]) {
         });
     }
     if drawn {
+        let others = openrgb::other_accounts_running();
+        if !others.is_empty() {
+            ui.label(
+                RichText::new(format!(
+                    "ArcheryCrate is also running in the account \"{}\". If that copy is an older \
+                     version it draws on this keyboard too, and the two fight (fast flashing, \
+                     effects that don't stick). Update ArcheryCrate there too, or quit it.",
+                    others.join("\", \"")
+                ))
+                .color(Color32::from_rgb(255, 180, 60))
+                .size(12.5),
+            );
+        }
+        let moving = !matches!(openrgb::effect_of(&m.name), Some(openrgb::Effect::Static | openrgb::Effect::Off));
         ui.label(
-            RichText::new(
-                "ArcheryCrate draws this wave itself (the keyboard's own wave doesn't start through \
-                 OpenRGB). It keeps moving while ArcheryCrate or its tray icon is running.",
-            )
+            RichText::new(if openrgb::effect_of(&m.name) == Some(openrgb::Effect::Ripple) {
+                "ArcheryCrate draws this ripple itself (this keyboard ignores its own effects through \
+                 OpenRGB): it watches which keys of this keyboard you press, only to light them, and \
+                 keeps nothing. Works while ArcheryCrate or its tray icon is running."
+            } else if moving {
+                "ArcheryCrate draws this effect itself (this keyboard ignores its own effects through \
+                 OpenRGB). It keeps moving while ArcheryCrate or its tray icon is running."
+            } else {
+                "ArcheryCrate sets this itself, key by key (this keyboard ignores its own effects \
+                 through OpenRGB)."
+            })
             .color(DIM())
             .size(12.5),
         );

@@ -126,6 +126,10 @@ pub struct Device {
     pub colors: Vec<[u8; 3]>,
     /// Each light's position left (0) to right (1).
     pub led_x: Vec<f32>,
+    /// Each light's row, top (0) to bottom (1).
+    pub led_y: Vec<f32>,
+    /// Each light's name as OpenRGB calls it ("Key: A").
+    pub led_names: Vec<String>,
 }
 
 impl Device {
@@ -171,10 +175,16 @@ impl Device {
             && (desc.contains("n-key") || desc.contains("laptop") || desc.contains("aura core") || desc.contains("tuf"))
     }
 
-    /// Its own "Rainbow Wave" doesn't start when OpenRGB sends it (the G915 TKL on OpenRGB 1.1
-    /// stays dark or still), so ArcheryCrate draws the wave itself through "Direct".
-    pub fn draws_wave_itself(&self) -> bool {
+    /// The G915 TKL ignores its own effects when OpenRGB sends them (OpenRGB 1.1 reports the
+    /// new effect, but the keys stay as they were), so ArcheryCrate draws them itself through
+    /// "Direct": one colour after another, which the keyboard does follow.
+    pub fn draws_effects_itself(&self) -> bool {
         self.name.to_uppercase().contains("G915") && self.mode("direct").is_some()
+    }
+
+    /// This choice is one ArcheryCrate draws on this device itself.
+    pub fn draws(&self, c: &Choice) -> bool {
+        self.draws_effects_itself() && effect_of(&c.mode).is_some()
     }
 
     pub fn is_keyboard(&self) -> bool {
@@ -352,6 +362,7 @@ fn parse_device(data: &[u8], proto: u32, index: u32) -> Option<Device> {
     // for effects ArcheryCrate draws itself.
     let n_zones = r.u16()?;
     let mut led_x: Vec<f32> = Vec::new();
+    let mut led_y: Vec<f32> = Vec::new();
     for _ in 0..n_zones {
         r.string()?;
         r.i32()?;
@@ -372,6 +383,8 @@ fn parse_device(data: &[u8], proto: u32, index: u32) -> Option<Device> {
                     let v = v as usize;
                     if v < count && w > 1 {
                         led_x[start + v] = col as f32 / (w - 1) as f32;
+                        led_y.resize(led_x.len(), 0.5);
+                        led_y[start + v] = if h > 1 { row as f32 / (h - 1) as f32 } else { 0.5 };
                     }
                 }
                 let _ = row;
@@ -389,7 +402,7 @@ fn parse_device(data: &[u8], proto: u32, index: u32) -> Option<Device> {
     }
     let n_leds = r.u16()? as usize;
     for _ in 0..n_leds {
-        r.string()?;
+        d.led_names.push(r.string()?);
         r.u32()?;
     }
     d.leds = n_leds;
@@ -399,6 +412,8 @@ fn parse_device(data: &[u8], proto: u32, index: u32) -> Option<Device> {
     }
     led_x.resize(d.leds, 0.5);
     d.led_x = led_x;
+    led_y.resize(d.leds, 0.5);
+    d.led_y = led_y;
     Some(d)
 }
 
@@ -520,14 +535,14 @@ impl Client {
 
     /// Put a choice on a device. Returns a short description of what was sent.
     pub fn apply(&mut self, d: &Device, c: &Choice) -> Result<String, String> {
-        if is_wave(&c.mode) && d.draws_wave_itself() {
-            // "Direct" now; the animator (`spawn_animator`) keeps the wave moving.
+        if d.draws(c) {
+            // "Direct" now; the animator (`spawn_animator`) keeps it going.
             let (index, m) = d.mode("direct").ok_or("no Direct effect")?;
             let m = m.clone();
             self.update_mode(d.index, index, &m)?;
-            self.update_leds(d.index, &wave_frame(d, c, now_secs()))?;
+            self.update_leds(d.index, &effect_frame(d, c, now_secs()))?;
             self.count()?;
-            return Ok("Rainbow Wave (drawn by ArcheryCrate)".into());
+            return Ok(format!("{} (drawn by ArcheryCrate)", c.mode));
         }
         let (index, m) = d.mode(&c.mode).ok_or_else(|| format!("{} has no \"{}\" effect", d.name, c.mode))?;
         let mut m = m.clone();
@@ -555,6 +570,13 @@ impl Client {
             m.color_mode = COLORS_MODE_SPECIFIC;
         }
         self.update_mode(d.index, index, &m)?;
+        // A wave picture already on its way may land just after the new effect and cover it
+        // on the keyboard: send the effect once more after it.
+        if d.draws_effects_itself() {
+            self.count()?;
+            std::thread::sleep(Duration::from_millis(250));
+            self.update_mode(d.index, index, &m)?;
+        }
         if per_led && d.leds > 0 {
             m.color_mode = COLORS_PER_LED;
             self.update_leds(d.index, &vec![color; d.leds])?;
@@ -576,6 +598,61 @@ pub fn is_wave(mode: &str) -> bool {
     mode.to_lowercase().contains("wave")
 }
 
+/// The effects ArcheryCrate can draw itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effect {
+    Static,
+    Off,
+    Breathing,
+    Cycle,
+    Wave,
+    /// Keys light up as they're pressed and a ring spreads out from each one.
+    Ripple,
+}
+
+pub fn effect_of(mode: &str) -> Option<Effect> {
+    let m = mode.to_lowercase();
+    if m.contains("reactive") || m.contains("ripple") {
+        Some(Effect::Ripple)
+    } else if m.contains("wave") {
+        Some(Effect::Wave)
+    } else if m.contains("breath") {
+        Some(Effect::Breathing)
+    } else if m.contains("cycle") || m.contains("spectrum") {
+        Some(Effect::Cycle)
+    } else if m == "static" {
+        Some(Effect::Static)
+    } else if m == "off" {
+        Some(Effect::Off)
+    } else {
+        None
+    }
+}
+
+/// One picture of any effect ArcheryCrate draws itself.
+pub fn effect_frame(d: &Device, c: &Choice, t: f64) -> Vec<[u8; 3]> {
+    let v = c.brightness.min(100) as f32 / 100.0;
+    let one = |rgb: [u8; 3], k: f32| vec![rgb.map(|x| (x as f32 * k).round() as u8); d.leds];
+    match effect_of(&c.mode) {
+        Some(Effect::Wave) => wave_frame(d, c, t),
+        Some(Effect::Off) => vec![[0, 0, 0]; d.leds],
+        Some(Effect::Ripple) => ripple_frame(d, c),
+        Some(Effect::Breathing) => {
+            // One breath: 8 s at 0 % speed, 0.8 s at 100 %. 40 brightness levels.
+            let period = 8.0 * (0.1f64).powf(c.speed.min(100) as f64 / 100.0);
+            let k = (0.5 - 0.5 * (std::f64::consts::TAU * (t / period).fract()).cos()) as f32;
+            one(c.color, (k * k * 40.0).round() / 40.0 * v)
+        }
+        Some(Effect::Cycle) => {
+            // Once round the rainbow: 40 s at 0 %, 1.5 s at 100 %.
+            let period = 40.0 * (1.5f64 / 40.0).powf(c.speed.min(100) as f64 / 100.0);
+            let h = ((t / period).fract() as f32 * 180.0).round() / 180.0;
+            vec![hsv_rgb(h, v.max(0.05)); d.leds]
+        }
+        _ => one(c.color, v),
+    }
+}
+
 /// Seconds on the wall clock: every process drawing the wave (window and tray) agrees on it.
 fn now_secs() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
@@ -595,90 +672,435 @@ fn hsv_rgb(h: f32, v: f32) -> [u8; 3] {
     [r, g, b].map(|c: f32| (c * v * 255.0).round() as u8)
 }
 
+/// How long one full rainbow takes to cross the device: 0 % = 30 s, 50 % ≈ 6.7 s, 100 % = 1.5 s.
+pub fn wave_period(speed: u8) -> f64 {
+    30.0 * (1.5f64 / 30.0).powf(speed.min(100) as f64 / 100.0)
+}
+
 /// One picture of the rainbow wave: a full rainbow across the device, moving left or right.
-/// Speed 0 % takes 10 s per pass, 100 % takes 2.5 s (faster only skips colours on a wireless
-/// keyboard). Colours come in 18 steps: keys sharing a colour go to the keyboard together,
-/// which keeps each picture small enough for a wireless link.
+/// Hues come in 5° steps (72 per rainbow), fine enough that each key fades from colour to
+/// colour; keys in the same column share a colour, so a picture holds only about 20 distinct
+/// colours, which keeps it small enough for a wireless link.
 pub fn wave_frame(d: &Device, c: &Choice, t: f64) -> Vec<[u8; 3]> {
-    const STEPS: f32 = 18.0;
-    let period = 10.0 - 7.5 * c.speed.min(100) as f64 / 100.0;
-    let phase = (t / period).fract() as f32;
+    const STEPS: f32 = 72.0;
+    let phase = (t / wave_period(c.speed)).fract() as f32;
     // Direction 1 = "Right": colours travel to the right.
     let shift = if c.direction == 1 { -phase } else { phase };
     let v = c.brightness.clamp(5, 100) as f32 / 100.0;
     (0..d.leds)
         .map(|i| {
             let h = (d.led_x.get(i).copied().unwrap_or(0.5) + shift).rem_euclid(1.0);
-            hsv_rgb((h * STEPS).floor() / STEPS, v)
+            hsv_rgb((h * STEPS).round() / STEPS, v)
         })
         .collect()
 }
 
-/// Only one ArcheryCrate process (window or tray) draws waves at a time: whichever holds this
-/// lock. The system lets go of it when that process ends, so another one takes over.
-fn wave_lock() -> Option<std::fs::File> {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    let f = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("archerycrate-wave.lock")).ok()?;
-    f.try_lock().ok().map(|_| f)
+// ---------------------------------------------------------------------------------------------
+// Key presses, for the ripple effect.
+//
+// The keyboard's own reactive effect doesn't start through OpenRGB, and OpenRGB doesn't say
+// which keys are pressed, so ArcheryCrate reads that from the keyboard's HID interface
+// (the hidraw device named "...G915...", which OpenRGB's device rules already open to the
+// person logged in). Only while a ripple is picked; presses are kept for 3 s, never saved.
+
+static PRESSES: Mutex<Vec<(u16, Instant)>> = Mutex::new(Vec::new());
+static KEYS_WANTED: Mutex<Option<Instant>> = Mutex::new(None);
+static KEYS_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// OpenRGB's light name for a HID keyboard usage.
+fn key_name(usage: u16) -> Option<String> {
+    let n = |s: &str| Some(format!("Key: {s}"));
+    match usage {
+        4..=29 => n(&((b'A' + (usage - 4) as u8) as char).to_string()),
+        30..=38 => n(&(usage - 29).to_string()),
+        39 => n("0"),
+        58..=69 => n(&format!("F{}", usage - 57)),
+        _ => n(match usage {
+            40 => "Enter",
+            41 => "Escape",
+            42 => "Backspace",
+            43 => "Tab",
+            44 => "Space",
+            45 => "-",
+            46 => "=",
+            47 => "[",
+            48 => "]",
+            49 => "\\ (ANSI)",
+            50 => "#",
+            51 => ";",
+            52 => "'",
+            53 => "`",
+            54 => ",",
+            55 => ".",
+            56 => "/",
+            57 => "Caps Lock",
+            70 => "Print Screen",
+            71 => "Scroll Lock",
+            72 => "Pause/Break",
+            73 => "Insert",
+            74 => "Home",
+            75 => "Page Up",
+            76 => "Delete",
+            77 => "End",
+            78 => "Page Down",
+            79 => "Right Arrow",
+            80 => "Left Arrow",
+            81 => "Down Arrow",
+            82 => "Up Arrow",
+            100 => "\\ (ISO)",
+            101 => "Menu",
+            0xE0 => "Left Control",
+            0xE1 => "Left Shift",
+            0xE2 => "Left Alt",
+            0xE3 => "Left Windows",
+            0xE4 => "Right Control",
+            0xE5 => "Right Shift",
+            0xE6 => "Right Alt",
+            0xE7 => "Right Windows",
+            _ => return None,
+        }),
+    }
 }
 
-/// Keeps ArcheryCrate-drawn waves moving (about 15 pictures a second) on devices whose saved
+/// The keyboard's HID interface that carries its key reports.
+fn find_key_device() -> Option<std::path::PathBuf> {
+    for e in std::fs::read_dir("/sys/class/hidraw").ok()?.flatten() {
+        let uevent = std::fs::read_to_string(e.path().join("device/uevent")).unwrap_or_default();
+        let named = uevent.lines().any(|l| l.starts_with("HID_NAME=") && l.to_uppercase().contains("G915"));
+        if !named {
+            continue;
+        }
+        // Report 1 must be a keyboard (usage page 1, usage 6): 05 01 09 06.
+        let desc = std::fs::read(e.path().join("device/report_descriptor")).unwrap_or_default();
+        if desc.starts_with(&[0x05, 0x01, 0x09, 0x06]) {
+            return Some(std::path::Path::new("/dev").join(e.file_name()));
+        }
+    }
+    None
+}
+
+/// The keys held down in one key report (report 1: modifiers, then one bit per key from
+/// usage 4 up).
+fn keys_in_report(r: &[u8]) -> Vec<u16> {
+    let mut out = Vec::new();
+    if r.first() != Some(&1) || r.len() < 16 {
+        return out;
+    }
+    for b in 0..8u16 {
+        if r[1] & (1 << b) != 0 {
+            out.push(0xE0 + b);
+        }
+    }
+    for (i, byte) in r[2..16].iter().enumerate() {
+        for b in 0..8 {
+            if byte & (1 << b) != 0 {
+                out.push(4 + (i * 8 + b) as u16);
+            }
+        }
+    }
+    out
+}
+
+/// Starts reading key presses (if it isn't already), for as long as ripples are wanted.
+fn want_key_presses() {
+    *KEYS_WANTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    if KEYS_RUNNING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("openrgb-keys".into()).spawn(|| {
+        let wanted = || {
+            KEYS_WANTED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(3))
+        };
+        while wanted() {
+            let Some(path) = find_key_device() else {
+                std::thread::sleep(Duration::from_secs(2));
+                continue;
+            };
+            let Ok(mut f) = std::fs::File::open(&path) else {
+                std::thread::sleep(Duration::from_secs(2));
+                continue;
+            };
+            let mut held: Vec<u16> = Vec::new();
+            let mut buf = [0u8; 64];
+            // A read waits for the next report; the keyboard sends one per press and release.
+            while let Ok(n) = f.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                if buf[0] == 1 {
+                    let now = keys_in_report(&buf[..n]);
+                    let mut p = PRESSES.lock().unwrap_or_else(|e| e.into_inner());
+                    p.retain(|(_, t)| t.elapsed() < Duration::from_secs(3));
+                    for k in now.iter().filter(|k| !held.contains(k)) {
+                        p.push((*k, Instant::now()));
+                    }
+                    held = now;
+                }
+                if !wanted() {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        PRESSES.lock().unwrap_or_else(|e| e.into_inner()).retain(|_| false);
+        KEYS_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+    });
+    if spawned.is_err() {
+        KEYS_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// One picture of the ripple: dark keys; a pressed key flashes in the colour and a ring of
+/// it spreads across the keyboard. Speed 0 % spreads at half a keyboard a second, 100 % at
+/// three keyboards a second.
+fn ripple_frame(d: &Device, c: &Choice) -> Vec<[u8; 3]> {
+    want_key_presses();
+    let presses: Vec<(u16, Instant)> = PRESSES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let rate = 0.5 * 6.0f32.powf(c.speed.min(100) as f32 / 100.0);
+    let v = c.brightness.min(100) as f32 / 100.0;
+    // Rows are closer together than the keyboard is wide.
+    const ROW: f32 = 0.33;
+    let origins: Vec<(f32, f32, f32)> = presses
+        .iter()
+        .filter_map(|(k, t)| {
+            let name = key_name(*k)?;
+            let i = d.led_names.iter().position(|n| *n == name)?;
+            Some((d.led_x.get(i).copied()?, d.led_y.get(i).copied().unwrap_or(0.5) * ROW, t.elapsed().as_secs_f32()))
+        })
+        .collect();
+    (0..d.leds)
+        .map(|i| {
+            let (x, y) = (d.led_x.get(i).copied().unwrap_or(0.5), d.led_y.get(i).copied().unwrap_or(0.5) * ROW);
+            let mut k: f32 = 0.0;
+            for (ox, oy, age) in &origins {
+                let dist = ((x - ox).powi(2) + (y - oy).powi(2)).sqrt();
+                let radius = age * rate;
+                let life = (1.0 - radius / 1.2).max(0.0);
+                // The ring, about a key wide, fading as it spreads.
+                let ring = (1.0 - (dist - radius).abs() / 0.07).max(0.0) * life;
+                // The pressed key itself, fading over half a second.
+                let key = if dist < 0.02 { (1.0 - age / 0.5).max(0.0) } else { 0.0 };
+                k = k.max(ring).max(key);
+            }
+            let k = (k * 8.0).round() / 8.0 * v;
+            c.color.map(|x| (x as f32 * k).round() as u8)
+        })
+        .collect()
+}
+
+/// Accounts other than this one that are running ArcheryCrate right now (from the process
+/// list). Their copy shares OpenRGB with this one; an older copy draws its own wave, and two
+/// waves on one keyboard flash and fight. Looked up at most every few seconds.
+pub fn other_accounts_running() -> Vec<String> {
+    static CACHE: Mutex<Option<(Instant, Vec<String>)>> = Mutex::new(None);
+    let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((t, v)) = g.as_ref() {
+        if t.elapsed() < Duration::from_secs(5) {
+            return v.clone();
+        }
+    }
+    let v = scan_other_accounts();
+    *g = Some((Instant::now(), v.clone()));
+    v
+}
+
+fn scan_other_accounts() -> Vec<String> {
+    use std::os::unix::fs::MetadataExt;
+    let me = std::fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(u32::MAX);
+    let mut uids: Vec<u32> = Vec::new();
+    for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let p = e.path();
+        if !p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit())) {
+            continue;
+        }
+        let comm = std::fs::read_to_string(p.join("comm")).unwrap_or_default();
+        if comm.trim() != "archerycrate" {
+            continue;
+        }
+        if let Ok(m) = std::fs::metadata(&p) {
+            if m.uid() != me && !uids.contains(&m.uid()) {
+                uids.push(m.uid());
+            }
+        }
+    }
+    let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+    uids.iter()
+        .map(|u| {
+            passwd
+                .lines()
+                .find_map(|l| {
+                    let f: Vec<&str> = l.split(':').collect();
+                    (f.len() > 2 && f[2] == u.to_string()).then(|| f[0].to_string())
+                })
+                .unwrap_or_else(|| format!("user {u}"))
+        })
+        .collect()
+}
+
+/// Every ArcheryCrate on this computer, in every user account, shares one OpenRGB server, so
+/// only one of them may draw waves: the one that holds this local port. The system frees it
+/// when that program ends, and another one takes over. The others send it each choice the
+/// person makes (one JSON line per choice), so the newest choice from any account is drawn.
+const WAVE_PORT: u16 = 6745;
+
+#[derive(Serialize, Deserialize)]
+struct WaveNote {
+    key: String,
+    choice: Choice,
+}
+
+fn tell_drawer(notes: &[WaveNote]) {
+    let addr = SocketAddr::from(([127, 0, 0, 1], WAVE_PORT));
+    if let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_millis(300)) {
+        let _ = s.set_write_timeout(Some(Duration::from_millis(500)));
+        for n in notes {
+            if let Ok(mut line) = serde_json::to_string(n) {
+                line.push('\n');
+                let _ = s.write_all(line.as_bytes());
+            }
+        }
+    }
+}
+
+/// Choices other ArcheryCrates sent to the drawer.
+fn read_notes(l: &std::net::TcpListener) -> Vec<WaveNote> {
+    use std::io::BufRead;
+    let mut out = Vec::new();
+    while let Ok((s, _)) = l.accept() {
+        let _ = s.set_nonblocking(false);
+        let _ = s.set_read_timeout(Some(Duration::from_millis(300)));
+        for line in std::io::BufReader::new(s).lines().take(64) {
+            let Ok(line) = line else { break };
+            if let Ok(n) = serde_json::from_str::<WaveNote>(&line) {
+                out.push(n);
+            }
+        }
+    }
+    out
+}
+
+/// Keeps ArcheryCrate-drawn waves moving (about 15 pictures a second) on devices whose newest
 /// choice is a wave, while OpenRGB has them in Direct. Reads the saved settings, so it runs in
-/// both the window and the tray process; `wave_lock` lets only one of them draw, and the other
-/// takes over when that one ends (the wave keeps going after the window closes).
+/// both the window and the tray process; only the holder of `WAVE_PORT` draws.
 pub fn spawn_animator() {
     std::thread::Builder::new()
         .name("openrgb-wave".into())
         .spawn(move || {
             let mut client: Option<Client> = None;
-            let mut settings = crate::settings::Settings::load();
-            let mut loaded = Instant::now();
-            let mut lock: Option<std::fs::File> = None;
+            let mut lock: Option<std::net::TcpListener> = None;
+            // The newest choice per device (from these settings or another ArcheryCrate).
+            let mut latest: std::collections::BTreeMap<String, Choice> = Default::default();
+            // This account's choices as last seen (a change is a new choice to pass on).
+            let mut own: std::collections::BTreeMap<String, Choice> = Default::default();
+            let mut loaded: Option<Instant> = None;
+            let mut on = false;
+            let mut list: Vec<Device> = Vec::new();
+            let mut listed: Option<Instant> = None;
+            let mut sent: std::collections::HashMap<u32, (Vec<[u8; 3]>, Instant)> = Default::default();
             loop {
-                if loaded.elapsed() > Duration::from_millis(400) {
-                    settings = crate::settings::Settings::load();
-                    loaded = Instant::now();
+                if loaded.is_none_or(|t| t.elapsed() > Duration::from_millis(400)) {
+                    let settings = crate::settings::Settings::load();
+                    on = settings.openrgb;
+                    let changed: Vec<WaveNote> = settings
+                        .openrgb_devices
+                        .iter()
+                        .filter(|(k, c)| own.get(*k) != Some(*c))
+                        .map(|(k, c)| WaveNote { key: k.clone(), choice: c.clone() })
+                        .collect();
+                    own = settings.openrgb_devices;
+                    if !changed.is_empty() {
+                        if lock.is_none() {
+                            tell_drawer(&changed);
+                        }
+                        for n in changed {
+                            latest.insert(n.key, n.choice);
+                        }
+                    }
+                    loaded = Some(Instant::now());
                 }
-                let waves: Vec<(&String, &Choice)> =
-                    settings.openrgb_devices.iter().filter(|(_, c)| is_wave(&c.mode)).collect();
-                let idle = !settings.openrgb || waves.is_empty();
-                if !idle && lock.is_none() {
-                    lock = wave_lock();
-                }
-                if idle || lock.is_none() {
+                if !on {
                     client = None;
                     lock = None;
                     std::thread::sleep(Duration::from_secs(1));
                     continue;
                 }
+                if lock.is_none() {
+                    lock = std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], WAVE_PORT)))
+                        .ok()
+                        .filter(|l| l.set_nonblocking(true).is_ok());
+                }
+                let Some(l) = &lock else {
+                    // Another ArcheryCrate draws; look again now and then in case it ends.
+                    client = None;
+                    std::thread::sleep(Duration::from_secs(1));
+                    continue;
+                };
+                for n in read_notes(l) {
+                    latest.insert(n.key, n.choice);
+                }
+                if !latest.values().any(|c| effect_of(&c.mode).is_some()) {
+                    client = None;
+                    std::thread::sleep(Duration::from_millis(250));
+                    continue;
+                }
                 if client.is_none() {
                     client = Client::connect().ok();
+                    listed = None;
+                    sent.clear();
                     if client.is_none() {
                         std::thread::sleep(Duration::from_secs(3));
                         continue;
                     }
                 }
                 let Some(c) = client.as_mut() else { continue };
-                let t = now_secs();
                 let mut ok = true;
-                match c.devices() {
-                    Ok(list) => {
-                        for d in list.iter().filter(|d| d.draws_wave_itself()) {
-                            // Only while it's still in Direct (another effect picked since: stop).
-                            let direct = d.modes.get(d.active).is_some_and(|m| m.name.eq_ignore_ascii_case("direct"));
-                            if let Some((_, choice)) = waves.iter().find(|(k, _)| **k == d.key()) {
-                                if direct && c.update_leds(d.index, &wave_frame(d, choice, t)).is_err() {
-                                    ok = false;
-                                }
-                            }
+                // The device list (and which effect each one is in) every second, not every
+                // picture: asking for it costs more than the picture itself.
+                if listed.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) || c.list_changed {
+                    match c.devices() {
+                        Ok(l) => list = l,
+                        Err(_) => ok = false,
+                    }
+                    listed = Some(Instant::now());
+                }
+                let t = now_secs();
+                for d in list.iter_mut().filter(|d| d.draws_effects_itself()) {
+                    // Which effect it's in, fresh for every picture: once another effect is
+                    // picked, not one more wave picture may reach the keyboard (it would
+                    // cover the new effect).
+                    match c.device(d.index) {
+                        Ok(fresh) if fresh.key() == d.key() => d.active = fresh.active,
+                        _ => {
+                            ok = false;
+                            break;
                         }
                     }
-                    Err(_) => ok = false,
+                    // Only while it's still in Direct (another effect picked since: stop).
+                    let direct = d.modes.get(d.active).is_some_and(|m| m.name.eq_ignore_ascii_case("direct"));
+                    let Some(choice) = latest.get(&d.key()).filter(|c| d.draws(c)) else { continue };
+                    if !direct {
+                        sent.remove(&d.index);
+                        continue;
+                    }
+                    let frame = effect_frame(d, choice, t);
+                    // Same picture as last time: nothing to send (keeps the wireless link free),
+                    // except every few seconds, for a keyboard that just woke up.
+                    if sent.get(&d.index).is_some_and(|(f, at)| *f == frame && at.elapsed() < Duration::from_secs(4)) {
+                        continue;
+                    }
+                    if c.update_leds(d.index, &frame).is_err() {
+                        ok = false;
+                    }
+                    sent.insert(d.index, (frame, Instant::now()));
                 }
                 if !ok {
                     client = None;
                 }
-                std::thread::sleep(Duration::from_millis(66));
+                let ripple = latest.values().any(|c| effect_of(&c.mode) == Some(Effect::Ripple));
+                std::thread::sleep(Duration::from_millis(if ripple { 40 } else { 66 }));
             }
         })
         .ok();
@@ -1049,6 +1471,8 @@ fn sample_device() -> Device {
         leds: 92,
         colors: vec![[0, 200, 255]; 92],
         led_x: (0..92).map(|i| (i % 18) as f32 / 17.0).collect(),
+        led_y: (0..92).map(|i| (i / 18) as f32 / 5.0).collect(),
+        led_names: Vec::new(),
     }
 }
 
@@ -1132,6 +1556,7 @@ mod tests {
         for d in (0..n).filter_map(|i| c.device(i).ok()) {
             let xs: Vec<String> = d.led_x.iter().take(20).map(|x| format!("{x:.2}")).collect();
             println!("    led_x[..20] = {}", xs.join(" "));
+            println!("    names = {:?}", d.led_names);
             println!(
                 "#{} kind={} name={:?} vendor={:?} desc={:?} serial={:?} loc={:?} leds={} active={} ignored={}",
                 d.index, d.kind, d.name, d.vendor, d.description, d.serial, d.location, d.leds, d.active, d.is_laptop_builtin()

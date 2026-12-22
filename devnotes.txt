@@ -33,7 +33,7 @@ Stack:
 - OpenRGB is reached over its SDK protocol on TCP 127.0.0.1:6742 (own client in
   src/openrgb.rs; no crate). The Flatpak needs --share=network for that.
 
-Current version: 0.5.0 (Cargo.toml). Releases: GitHub "redbeard1083/ArcheryCrate".
+Current version: 0.5.1 (Cargo.toml). Releases: GitHub "redbeard1083/ArcheryCrate".
 
 
 2. HOW TO RUN
